@@ -1,0 +1,165 @@
+name: Snyk SCA - Full Report
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  snyk-sca:
+    name: SCA scan and security reports
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Snyk CLI
+        uses: snyk/actions/setup@master
+
+      - name: Run Snyk SCA
+        id: snyk
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        shell: bash
+        run: |
+          set +e
+          snyk test --json-file-output=snyk-sca.json --sarif-file-output=snyk-sca.sarif 2>&1 | tee snyk-sca.txt
+          code=${PIPESTATUS[0]}
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Create HTML report
+        if: always() && hashFiles('snyk-sca.json') != ''
+        continue-on-error: true
+        run: npx --yes snyk-to-html -i snyk-sca.json -o snyk-sca-report.html
+
+      - name: Generate PDF report
+        if: always() && hashFiles('snyk-sca.json') != ''
+        continue-on-error: true
+        run: |
+          python -m pip install --quiet reportlab
+          python <<'PY'
+          import json
+          from xml.sax.saxutils import escape
+          from reportlab.lib import colors
+          from reportlab.lib.pagesizes import A4, landscape
+          from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+          from reportlab.lib.units import mm
+          from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+
+          with open('snyk-sca.json', encoding='utf-8') as f:
+              report = json.load(f)
+          vulns = report.get('vulnerabilities', []) if isinstance(report, dict) else []
+          if not isinstance(vulns, list):
+              vulns = []
+          levels = ('critical', 'high', 'medium', 'low')
+          counts = {s: sum(1 for v in vulns if str(v.get('severity', 'unknown')).lower() == s) for s in levels}
+          styles = getSampleStyleSheet()
+          styles.add(ParagraphStyle(name='CellSmall', parent=styles['BodyText'], fontSize=7.5, leading=9, wordWrap='CJK'))
+          styles.add(ParagraphStyle(name='ReportTitle', parent=styles['Title'], fontSize=21, leading=26, textColor=colors.HexColor('#17365D')))
+          doc = SimpleDocTemplate('snyk-sca-report.pdf', pagesize=landscape(A4), rightMargin=12*mm, leftMargin=12*mm, topMargin=14*mm, bottomMargin=14*mm, title='Snyk SCA Security Report')
+          story = [Paragraph('Snyk SCA Security Report', styles['ReportTitle']), Paragraph('Open-source dependency vulnerability assessment', styles['Normal']), Spacer(1, 6*mm)]
+          story.append(Paragraph(f'<b>Project:</b> {escape(str(report.get("projectName") or report.get("displayTargetFile") or "Repository"))} &nbsp;&nbsp; <b>Total vulnerabilities:</b> {len(vulns)}', styles['Normal']))
+          story.append(Spacer(1, 4*mm))
+          summary = [['Severity', 'Count']] + [[s.capitalize(), str(counts[s])] for s in levels] + [['Other / unknown', str(sum(1 for v in vulns if str(v.get('severity', 'unknown')).lower() not in levels))]]
+          t = Table(summary, colWidths=[55*mm, 25*mm], hAlign='LEFT')
+          t.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#17365D')),('TEXTCOLOR',(0,0),(-1,0),colors.white),('GRID',(0,0),(-1,-1),0.4,colors.HexColor('#CBD5E1')),('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#F1F5F9')]),('PADDING',(0,0),(-1,-1),5)]))
+          story += [t, Spacer(1, 5*mm), Paragraph('Vulnerability details', styles['Heading2'])]
+          rows = [[Paragraph('<b>Severity</b>', styles['CellSmall']), Paragraph('<b>Vulnerability</b>', styles['CellSmall']), Paragraph('<b>Package</b>', styles['CellSmall']), Paragraph('<b>Installed</b>', styles['CellSmall']), Paragraph('<b>Fix available</b>', styles['CellSmall']), Paragraph('<b>Direct / transitive path</b>', styles['CellSmall'])]]
+          for v in vulns:
+              path = ' → '.join(str(x) for x in (v.get('from') or []))
+              rows.append([Paragraph(escape(str(v.get('severity', 'unknown')).upper()), styles['CellSmall']), Paragraph(escape(str(v.get('title') or v.get('id') or 'Vulnerability')), styles['CellSmall']), Paragraph(escape(str(v.get('name', '—'))), styles['CellSmall']), Paragraph(escape(str(v.get('version', '—'))), styles['CellSmall']), Paragraph(escape(', '.join(v.get('fixedIn') or []) or 'No fix listed'), styles['CellSmall']), Paragraph(escape(path or '—'), styles['CellSmall'])])
+          if len(rows) == 1:
+              rows.append([Paragraph('—', styles['CellSmall']), Paragraph('No vulnerabilities returned in the JSON report.', styles['CellSmall']), Paragraph('—', styles['CellSmall']), Paragraph('—', styles['CellSmall']), Paragraph('—', styles['CellSmall']), Paragraph('—', styles['CellSmall'])])
+          table = Table(rows, colWidths=[22*mm, 55*mm, 35*mm, 22*mm, 30*mm, 75*mm], repeatRows=1, hAlign='LEFT')
+          table.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#17365D')),('TEXTCOLOR',(0,0),(-1,0),colors.white),('GRID',(0,0),(-1,-1),0.35,colors.HexColor('#CBD5E1')),('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#F8FAFC')]),('VALIGN',(0,0),(-1,-1),'TOP'),('PADDING',(0,0),(-1,-1),4)]))
+          story.append(table)
+          story.append(Spacer(1, 5*mm))
+          story.append(Paragraph('Generated automatically by GitHub Actions using Snyk CLI. Refer to the JSON/SARIF artifacts and Snyk project for complete context and remediation guidance.', styles['Italic']))
+          def footer(canvas, document):
+              canvas.saveState()
+              canvas.setFont('Helvetica', 8)
+              canvas.setFillColor(colors.HexColor('#64748B'))
+              canvas.drawString(12*mm, 7*mm, 'Snyk SCA · Automated report')
+              canvas.drawRightString(landscape(A4)[0]-12*mm, 7*mm, f'Page {document.page}')
+              canvas.restoreState()
+          doc.build(story, onFirstPage=footer, onLaterPages=footer)
+          print(f'Created PDF with {len(vulns)} vulnerabilities.')
+          PY
+
+      - name: Create detailed GitHub Summary
+        if: always()
+        env:
+          SNYK_EXIT_CODE: ${{ steps.snyk.outputs.exit_code }}
+        shell: bash
+        run: |
+          s="$GITHUB_STEP_SUMMARY"
+          echo '# 🛡️ Snyk SCA — Dependency Security Report' >> "$s"
+          echo >> "$s"
+          case "$SNYK_EXIT_CODE" in
+            0) echo '✅ **Passed:** no vulnerabilities were reported.' >> "$s" ;;
+            1) echo '❌ **Vulnerabilities found.** Review the details and remediation guidance.' >> "$s" ;;
+            2|3) echo "⚠️ **Scan error** (exit code $SNYK_EXIT_CODE). Check authentication, supported manifests, and logs." >> "$s" ;;
+            *) echo '⚠️ **Scan status unknown.** Review the workflow logs.' >> "$s" ;;
+          esac
+          echo >> "$s"
+          if [ -s snyk-sca.json ] && jq -e . snyk-sca.json >/dev/null 2>&1; then
+            total=$(jq '[.vulnerabilities[]?] | length' snyk-sca.json)
+            for level in critical high medium low; do
+              count=$(jq --arg level "$level" '[.vulnerabilities[]? | select((.severity // "unknown") == $level)] | length' snyk-sca.json)
+              eval "count_${level}=$count"
+            done
+            {
+              echo '## Overview'
+              echo '| Severity | Findings |'
+              echo '|---|---:|'
+              echo "| **Total** | **$total** |"
+              echo "| Critical | ${count_critical:-0} |"
+              echo "| High | ${count_high:-0} |"
+              echo "| Medium | ${count_medium:-0} |"
+              echo "| Low | ${count_low:-0} |"
+            } >> "$s"
+            if [ "$total" -gt 0 ]; then
+              echo >> "$s"
+              echo '## Vulnerability details (first 30)' >> "$s"
+              echo >> "$s"
+              echo '| Severity | Vulnerability | Package | Version | Fix available |' >> "$s"
+              echo '|---|---|---|---|---|' >> "$s"
+              jq -r '.vulnerabilities[:30][]? | [(.severity // "unknown" | ascii_upcase), ((.title // .id // "Vulnerability") | gsub("[|\\r\\n]"; " ")), (.name // "—"), (.version // "—"), ((.fixedIn // []) | join(", ") | if . == "" then "No fix listed" else . end)] | "| " + join(" | ") + " |"' snyk-sca.json >> "$s"
+              echo >> "$s"
+              echo '### Remediation hint' >> "$s"
+              echo 'Review the recommended fixed versions in the report; validate dependency upgrades with the project tests before merging.' >> "$s"
+            fi
+          else
+            echo 'JSON report unavailable or invalid. Check the Snyk scan logs.' >> "$s"
+          fi
+          echo >> "$s"
+          echo '## Reports' >> "$s"
+          echo '- Download the workflow artifact **snyk-sca-full-reports** for JSON, SARIF, HTML, PDF, and console output (formats may be absent if generation failed).' >> "$s"
+
+      - name: Upload all Snyk reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snyk-sca-full-reports
+          path: |
+            snyk-sca.json
+            snyk-sca.sarif
+            snyk-sca.txt
+            snyk-sca-report.html
+            snyk-sca-report.pdf
+          if-no-files-found: ignore
+
+      - name: Enforce Snyk result
+        if: always()
+        env:
+          SNYK_EXIT_CODE: ${{ steps.snyk.outputs.exit_code }}
+        shell: bash
+        run: |
+          if [ -z "$SNYK_EXIT_CODE" ]; then exit 1; fi
+          exit "$SNYK_EXIT_CODE"
