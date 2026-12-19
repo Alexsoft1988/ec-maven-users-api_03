@@ -25,7 +25,8 @@ jobs:
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         run: |
-          snyk code test --severity-threshold=high --sarif-file-output=snyk-code.sarif
+          snyk code test --severity-threshold=low --sarif-file-output=snyk-code.sarif
+          snyk code test --sarif-file-output=snyk-code.sarif
 
       - name: Add result to GitHub Summary
         if: always()
