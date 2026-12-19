@@ -80,3 +80,38 @@ jobs:
           name: docker-image
           path: image.tar
           retention-days: 1
+
+  # ─────────────────────────────────────────────
+  # Job 3: Publicar imagen en ACR
+  # ─────────────────────────────────────────────
+  publish-image:
+    name: Publish Image → ACR
+    runs-on: ubuntu-latest
+    needs: build-image
+
+    steps:
+      - name: Descargar imagen Docker
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+
+      - name: Cargar imagen en Docker
+        run: docker load -i image.tar
+
+      - name: Login en Azure Container Registry
+        run: |
+          docker login ${{ env.ACR_REGISTRY }} \
+            -u ${{ secrets.AZ_CLIENT_ID }} \
+            -p ${{ secrets.AZ_CLIENT_SECRET }}
+
+      - name: Tag y Push al ACR
+        run: |
+          set -eux
+          docker tag \
+            ${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }} \
+            ${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.run_number }}
+
+          docker push ${{ env.ACR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.run_number }}
+
+      - name: Logout del registry
+        run: docker logout ${{ env.ACR_REGISTRY }}
