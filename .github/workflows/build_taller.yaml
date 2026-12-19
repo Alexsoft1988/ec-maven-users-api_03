@@ -1,0 +1,44 @@
+name: CI/CD → Azure Container Instances - Build
+
+on:
+  # push:
+  #   branches: [ main ]
+  # pull_request:
+  #   branches: [ main ]
+  workflow_dispatch:
+
+env:
+  IMAGE_NAME:      mi-aplicacion-java
+  IMAGE_TAG:       latest
+  DOCKERFILE_PATH: Dockerfile
+  ACR_REGISTRY:    cregatceastus01.azurecr.io
+  APP_NAME:        myapp
+  ACI_NAME:        aci-myapp
+  RESOURCE_GROUP:  mod3lab2
+  LOCATION:        eastus
+  CONTAINER_PORT:  "8080"
+
+jobs:
+  # ─────────────────────────────────────────────
+  # Job 1: Compilar con Maven
+  # ─────────────────────────────────────────────
+  build-maven:
+    name: Compilar con Maven
+    runs-on: ubuntu-latest
+    container:
+      image: maven:3.8.4-openjdk-17-slim
+
+    steps:
+      - name: Checkout código fuente
+        uses: actions/checkout@v4
+
+      - name: Compilar con Maven (sin tests)
+        run: mvn -B -DskipTests clean package
+
+      - name: Subir artefacto JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-jar
+          path: target/*.jar
+          if-no-files-found: error
+          retention-days: 1
