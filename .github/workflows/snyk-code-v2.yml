@@ -1,0 +1,111 @@
+name: Snyk Code v2
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security-code:
+    name: Snyk Code Report
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Snyk CLI
+        uses: snyk/actions/setup@master
+
+      - name: Run Snyk Code
+        id: snyk
+        continue-on-error: true
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        shell: bash
+        run: |
+          set +e
+          snyk code test --sarif-file-output=snyk-code.sarif 2>&1 | tee snyk-output.txt
+          snyk_exit_code=${PIPESTATUS[0]}
+          echo "exit_code=$snyk_exit_code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Create rich job summary
+        if: always()
+        env:
+          SNYK_EXIT_CODE: ${{ steps.snyk.outputs.exit_code }}
+        shell: bash
+        run: |
+          summary="$GITHUB_STEP_SUMMARY"
+          echo '# 🛡️ Snyk Code — Security Report' >> "$summary"
+          echo >> "$summary"
+          if [ "$SNYK_EXIT_CODE" = "0" ]; then
+            echo '> ✅ **Status: Passed** · No findings caused the scan to fail.' >> "$summary"
+          else
+            echo '> ❌ **Status: Findings detected or scan failed** · Review the details below.' >> "$summary"
+          fi
+          echo >> "$summary"
+          echo '## 📊 Overview' >> "$summary"
+          if [ -s snyk-code.sarif ] && jq -e '.runs' snyk-code.sarif >/dev/null 2>&1; then
+            total=$(jq '[.runs[]?.results[]?] | length' snyk-code.sarif)
+            errors=$(jq '[.runs[]?.results[]? | select((.level // "") == "error")] | length' snyk-code.sarif)
+            warnings=$(jq '[.runs[]?.results[]? | select((.level // "") == "warning")] | length' snyk-code.sarif)
+            notes=$(jq '[.runs[]?.results[]? | select((.level // "") == "note")] | length' snyk-code.sarif)
+            {
+              echo '| Metric | Count |'
+              echo '|:--|--:|'
+              echo "| **Total findings** | **$total** |"
+              echo "| Error | $errors |"
+              echo "| Warning | $warnings |"
+              echo "| Note / Low | $notes |"
+            } >> "$summary"
+            echo >> "$summary"
+            if [ "$total" -gt 0 ]; then
+              echo '## 🔎 Findings' >> "$summary"
+              echo >> "$summary"
+              echo '| SARIF level | Finding | File | Line |' >> "$summary"
+              echo '|:--|:--|:--|--:|' >> "$summary"
+              jq -r '.runs[]?.results[]? | [((.level // "unknown") | ascii_upcase), ((.message.text // .ruleId // "Finding") | gsub("[|\\r\\n]"; " ")), (.locations[0].physicalLocation.artifactLocation.uri // "—"), ((.locations[0].physicalLocation.region.startLine // "") | tostring)] | "| " + join(" | ") + " |"' snyk-code.sarif >> "$summary"
+            else
+              echo '✅ No findings were listed in the SARIF report.' >> "$summary"
+            fi
+          else
+            echo 'SARIF report was not created or could not be parsed. See the raw scan output below.' >> "$summary"
+          fi
+          echo >> "$summary"
+          echo '<details>' >> "$summary"
+          echo '<summary>📋 Raw Snyk output</summary>' >> "$summary"
+          echo >> "$summary"
+          echo '```text' >> "$summary"
+          if [ -f snyk-output.txt ]; then cat snyk-output.txt >> "$summary"; else echo 'No output captured.' >> "$summary"; fi
+          echo '```' >> "$summary"
+          echo '</details>' >> "$summary"
+          echo >> "$summary"
+          echo '_SARIF and raw output are also available as workflow artifacts._' >> "$summary"
+
+      - name: Upload Snyk reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snyk-code-v2-reports
+          path: |
+            snyk-code.sarif
+            snyk-output.txt
+          if-no-files-found: ignore
+
+      - name: Enforce Snyk result
+        if: always()
+        env:
+          SNYK_EXIT_CODE: ${{ steps.snyk.outputs.exit_code }}
+        shell: bash
+        run: |
+          if [ -z "$SNYK_EXIT_CODE" ]; then
+            echo 'Snyk scan did not complete or its exit code was unavailable.'
+            exit 1
+          fi
+          exit "$SNYK_EXIT_CODE"
