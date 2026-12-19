@@ -38,9 +38,6 @@ jobs:
             --json-file-output=snyk-code.json
           snyk_exit_code=$?
           echo "exit_code=$snyk_exit_code" >> "$GITHUB_OUTPUT"
-
-          # Keep the job running so the report can be written to the summary.
-          # The final step below will restore the Snyk exit status.
           exit 0
 
       - name: Publish Snyk results to job summary
@@ -49,85 +46,97 @@ jobs:
           SNYK_EXIT_CODE: ${{ steps.snyk.outputs.exit_code }}
         shell: bash
         run: |
-          if [[ -f snyk-code.json ]]; then
-            python3 <<'PY'
+          python3 <<'PY'
           import json
           import os
           from collections import Counter
 
-          path = "snyk-code.json"
-          with open(path, encoding="utf-8") as f:
-              data = json.load(f)
+          summary_path = os.environ["GITHUB_STEP_SUMMARY"]
+          exit_code = os.environ.get("SNYK_EXIT_CODE", "")
+          data = None
+          try:
+              with open("snyk-code.json", encoding="utf-8") as f:
+                  data = json.load(f)
+          except (OSError, json.JSONDecodeError):
+              pass
 
-          # Snyk Code JSON can return either a list of issues or a wrapper object.
+          issues = []
           if isinstance(data, list):
               issues = data
-          else:
+          elif isinstance(data, dict):
               issues = data.get("issues", {}).get("results", [])
               if not issues and isinstance(data.get("runs"), list):
-                  issues = [
-                      result
-                      for run in data["runs"]
-                      for result in run.get("results", [])
-                  ]
+                  issues = [result for run in data["runs"] for result in run.get("results", [])]
 
           def severity(issue):
               attrs = issue.get("attributes", {}) if isinstance(issue, dict) else {}
-              return (
-                  attrs.get("severity")
-                  or issue.get("severity")
-                  or issue.get("level")
-                  or "unknown"
-              ).lower()
+              raw = attrs.get("severity") or issue.get("severity") or issue.get("level") or "unknown"
+              raw = str(raw).lower()
+              return {"error": "high", "warning": "medium", "note": "low"}.get(raw, raw)
+
+          def location(issue):
+              attrs = issue.get("attributes", {}) if isinstance(issue, dict) else {}
+              coords = attrs.get("coordinates") or []
+              if coords and isinstance(coords, list) and isinstance(coords[0], dict):
+                  item = coords[0]
+                  file_path = item.get("file") or item.get("path") or ""
+                  line = item.get("line") or item.get("startLine")
+                  return f"{file_path}:{line}" if file_path and line else file_path or "—"
+              for loc in issue.get("locations", []) if isinstance(issue, dict) else []:
+                  physical = loc.get("physicalLocation", {})
+                  artifact = physical.get("artifactLocation", {})
+                  region = physical.get("region", {})
+                  file_path = artifact.get("uri", "")
+                  line = region.get("startLine")
+                  if file_path:
+                      return f"{file_path}:{line}" if line else file_path
+              return "—"
 
           counts = Counter(severity(issue) for issue in issues)
-          exit_code = os.environ.get("SNYK_EXIT_CODE", "")
-          status = "✅ No high-severity findings detected" if exit_code == "0" else "⚠️ Snyk reported findings or the scan failed"
+          with open(summary_path, "a", encoding="utf-8") as out:
+              out.write("## 🔐 Snyk Code Analysis\n\n")
+              if exit_code == "0":
+                  out.write("✅ **Scan passed:** no findings met the configured high-severity threshold.\n\n")
+              elif exit_code:
+                  out.write(f"❌ **Scan failed or findings exceeded the configured threshold** (Snyk exit code: `{exit_code}`).\n\n")
+              else:
+                  out.write("⚠️ **Scan status unavailable.** Review the workflow logs.\n\n")
+              if data is None:
+                  out.write("Snyk did not produce a readable JSON report. Review the scan logs for authentication, configuration, or execution errors.\n")
+              else:
+                  out.write(f"**Findings in parsed report:** {len(issues)}\n\n")
+                  out.write("| Severity | Count |\n|---|---:|\n")
+                  for level in ("critical", "high", "medium", "low", "info", "unknown"):
+                      out.write(f"| {level.capitalize()} | {counts.get(level, 0)} |\n")
+                  if issues:
+                      out.write("\n### Findings (up to 20)\n\n")
+                      out.write("| Severity | Issue | File / Location |\n|---|---|---|\n")
+                      for issue in issues[:20]:
+                          attrs = issue.get("attributes", {}) if isinstance(issue, dict) else {}
+                          title = attrs.get("title") or issue.get("title") or issue.get("ruleId") or "Finding"
+                          title = str(title).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+                          loc = location(issue).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+                          out.write(f"| {severity(issue).capitalize()} | {title} | {loc} |\n")
+                      if len(issues) > 20:
+                          out.write(f"\n_Showing 20 of {len(issues)} findings. Download the SARIF artifact for more detail._\n")
 
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-              summary.write("## 🔐 Snyk Code Analysis\n\n")
-              summary.write(f"**Result:** {status}\n\n")
-              summary.write(f"**Total findings:** {len(issues)}\n\n")
-              summary.write("| Severity | Findings |\n|---|---:|\n")
-              for level in ("critical", "high", "medium", "low", "info", "unknown"):
-                  summary.write(f"| {level.capitalize()} | {counts.get(level, 0)} |\n")
-              summary.write("\n")
-              if issues:
-                  summary.write("### Findings (up to 20)\n\n")
-                  summary.write("| Severity | Issue | File / Location |\n|---|---|---|\n")
-                  for issue in issues[:20]:
-                      attrs = issue.get("attributes", {}) if isinstance(issue, dict) else {}
-                      title = attrs.get("title") or issue.get("title") or issue.get("ruleId") or "Finding"
-                      title = str(title).replace("|", "\\|").replace("\n", " ")
-                      locs = attrs.get("coordinates") or issue.get("locations") or []
-                      location = ""
-                      if locs:
-                          first = locs[0]
-                          if isinstance(first, dict):
-                              location = first.get("file") or first.get("physicalLocation", {}).get("artifactLocation", {}).get("uri", "")
-                              region = first.get("region") or first.get("physicalLocation", {}).get("region", {})
-                              line = region.get("startLine")
-                              if line:
-                                  location += f":{line}"
-                      location = str(location).replace("|", "\\|").replace("\n", " ")
-                      summary.write(f"| {severity(issue).capitalize()} | {title} | {location or '—'} |\n")
-                  if len(issues) > 20:
-                      summary.write(f"\n_Showing 20 of {len(issues)} findings. See the SARIF file/artifact for full details._\n")
-          PY
-          else
-            {
-              echo "## 🔐 Snyk Code Analysis"
-              echo
-              echo "⚠️ **Snyk did not produce a JSON report.** Review the scan logs for authentication, configuration, or execution errors."
-              echo
-              echo "Exit code: ${SNYK_EXIT_CODE:-not available}"
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Upload Snyk SARIF report
-        if: always() && hashFiles('snyk-code.sarif') != ''
+      - name: Upload Snyk reports
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: snyk-code-sarif
-          path: snyk-code.sarif
+          name: snyk-code-reports
+          path: |
+            snyk-code.sarif
+            snyk-code.json
           if-no-files-found: ignore
+
+      - name: Enforce Snyk result
+        if: always()
+        env:
+          SNYK_EXIT_CODE: ${{ steps.snyk.outputs.exit_code }}
+        run: |
+          if [[ -z "$SNYK_EXIT_CODE" ]]; then
+            echo "Snyk scan did not complete or its exit code was unavailable."
+            exit 1
+          fi
+          exit "$SNYK_EXIT_CODE"
